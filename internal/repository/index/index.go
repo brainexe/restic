@@ -526,18 +526,59 @@ func (idx *Index) merge(idx2 *Index) error {
 // DecodeIndex unserializes an index from buf.
 func DecodeIndex(buf []byte, id restic.ID) (idx *Index, err error) {
 	debug.Log("Start decoding index")
-	idxJSON := &jsonIndex{}
 
-	err = json.Unmarshal(buf, idxJSON)
-	if err != nil {
+	idx = NewIndex()
+	if err := decodeIndexJSON(buf, idx); err != nil {
 		debug.Log("Error %v", err)
 		return nil, errors.Wrap(err, "DecodeIndex")
 	}
+	idx.ids = append(idx.ids, id)
+	idx.final = true
 
-	idx = NewIndex()
-	for _, p := range idxJSON.Packs {
+	debug.Log("done")
+	return idx, nil
+}
+
+// decodeIndexJSON decodes the "packs" array one pack at a time and stores the
+// blobs directly in idx. This keeps peak memory usage low: buf, a single
+// decoded pack and idx are held in memory at the same time, instead of a
+// complete decoded copy of the index file. The extent of each pack value is
+// determined by scanJSONValue, which is much cheaper than letting a
+// json.Decoder scan every value twice; each pack is then validated and
+// decoded by a regular json.Unmarshal call.
+func decodeIndexJSON(buf []byte, idx *Index) error {
+	var errUnexpectedEnd = errors.New("unexpected end of JSON")
+
+	pos := skipJSONSpace(buf, 0)
+	if pos >= len(buf) {
+		return errUnexpectedEnd
+	}
+	if buf[pos] != '{' {
+		// json.Unmarshal treats a top-level null as an empty index
+		end, err := scanJSONValue(buf, pos)
+		if err == nil && bytes.Equal(buf[pos:end], []byte("null")) && skipJSONSpace(buf, end) == len(buf) {
+			return nil
+		}
+		return errors.Errorf("expected JSON object at offset %d", pos)
+	}
+	pos++
+
+	// reused for all packs, reset in decodePack
+	var p packJSON
+
+	decodePack := func(chunk []byte) error {
+		p.ID = restic.ID{}
+		// json decoding may reuse the backing array of p.Blobs without
+		// clearing it first, which would keep stale values for fields
+		// omitted due to omitempty. Clear it explicitly.
+		clear(p.Blobs[:cap(p.Blobs)])
+		p.Blobs = p.Blobs[:0]
+
+		if err := json.Unmarshal(chunk, &p); err != nil {
+			return err
+		}
+
 		packID := idx.addToPacks(p.ID)
-
 		for _, blob := range p.Blobs {
 			idx.store(packID, pack.Blob{
 				BlobHandle: restic.BlobHandle{
@@ -548,12 +589,203 @@ func DecodeIndex(buf []byte, id restic.ID) (idx *Index, err error) {
 				UncompressedLength: blob.UncompressedLength,
 			})
 		}
+		return nil
 	}
-	idx.ids = append(idx.ids, id)
-	idx.final = true
 
-	debug.Log("done")
-	return idx, nil
+	first := true
+	for {
+		pos = skipJSONSpace(buf, pos)
+		if pos >= len(buf) {
+			return errUnexpectedEnd
+		}
+		if buf[pos] == '}' {
+			pos++
+			break
+		}
+		if !first {
+			if buf[pos] != ',' {
+				return errors.Errorf("expected ',' or '}' at offset %d", pos)
+			}
+			pos = skipJSONSpace(buf, pos+1)
+			if pos >= len(buf) {
+				return errUnexpectedEnd
+			}
+		}
+		first = false
+
+		if buf[pos] != '"' {
+			return errors.Errorf("expected object key at offset %d", pos)
+		}
+		keyStart := pos
+		var err error
+		pos, err = scanJSONString(buf, pos)
+		if err != nil {
+			return err
+		}
+		key := buf[keyStart:pos]
+
+		pos = skipJSONSpace(buf, pos)
+		if pos >= len(buf) || buf[pos] != ':' {
+			return errors.Errorf("expected ':' at offset %d", pos)
+		}
+		pos = skipJSONSpace(buf, pos+1)
+		if pos >= len(buf) {
+			return errUnexpectedEnd
+		}
+
+		if !isJSONKey(key, "packs") {
+			// skip unknown fields such as "supersedes" written by older restic versions
+			pos, err = scanJSONValue(buf, pos)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		if buf[pos] != '[' {
+			// "packs": null is treated like an empty array
+			end, err := scanJSONValue(buf, pos)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(buf[pos:end], []byte("null")) {
+				return errors.Errorf("expected JSON array for packs at offset %d", pos)
+			}
+			pos = end
+			continue
+		}
+		pos++
+
+		firstPack := true
+		for {
+			pos = skipJSONSpace(buf, pos)
+			if pos >= len(buf) {
+				return errUnexpectedEnd
+			}
+			if buf[pos] == ']' {
+				pos++
+				break
+			}
+			if !firstPack {
+				if buf[pos] != ',' {
+					return errors.Errorf("expected ',' or ']' at offset %d", pos)
+				}
+				pos = skipJSONSpace(buf, pos+1)
+				if pos >= len(buf) {
+					return errUnexpectedEnd
+				}
+			}
+			firstPack = false
+
+			start := pos
+			pos, err = scanJSONValue(buf, pos)
+			if err != nil {
+				return err
+			}
+			if err := decodePack(buf[start:pos]); err != nil {
+				return err
+			}
+		}
+	}
+
+	// like json.Unmarshal, reject trailing data after the top-level object
+	if pos = skipJSONSpace(buf, pos); pos != len(buf) {
+		return errors.Errorf("unexpected trailing data at offset %d", pos)
+	}
+	return nil
+}
+
+// isJSONKey reports whether the raw JSON string key (including quotes) equals
+// name. Keys containing escape sequences are decoded before comparing.
+func isJSONKey(key []byte, name string) bool {
+	if bytes.Equal(key, []byte(`"`+name+`"`)) {
+		return true
+	}
+	if !bytes.ContainsRune(key, '\\') {
+		return false
+	}
+	var s string
+	return json.Unmarshal(key, &s) == nil && s == name
+}
+
+func skipJSONSpace(buf []byte, pos int) int {
+	for pos < len(buf) {
+		switch buf[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// scanJSONString returns the position directly after the JSON string starting
+// at buf[pos], which must be a '"'.
+func scanJSONString(buf []byte, pos int) (int, error) {
+	i := pos + 1
+	for i < len(buf) {
+		j := bytes.IndexByte(buf[i:], '"')
+		if j < 0 {
+			break
+		}
+		q := i + j
+		// the quote only terminates the string if it is preceded by an even
+		// number of backslashes
+		backslashes := 0
+		for k := q - 1; k > pos && buf[k] == '\\'; k-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			return q + 1, nil
+		}
+		i = q + 1
+	}
+	return 0, errors.New("unterminated JSON string")
+}
+
+// scanJSONValue returns the position directly after the JSON value starting
+// at buf[pos]. The value is only scanned to determine its extent, it is not
+// validated.
+func scanJSONValue(buf []byte, pos int) (int, error) {
+	switch buf[pos] {
+	case '"':
+		return scanJSONString(buf, pos)
+	case '{', '[':
+		depth := 0
+		for pos < len(buf) {
+			switch buf[pos] {
+			case '"':
+				var err error
+				pos, err = scanJSONString(buf, pos)
+				if err != nil {
+					return 0, err
+				}
+			case '{', '[':
+				depth++
+				pos++
+			case '}', ']':
+				depth--
+				pos++
+				if depth == 0 {
+					return pos, nil
+				}
+			default:
+				pos++
+			}
+		}
+		return 0, errors.New("unexpected end of JSON value")
+	default:
+		// literals: numbers, true, false, null
+		for pos < len(buf) {
+			switch buf[pos] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return pos, nil
+			}
+			pos++
+		}
+		return pos, nil
+	}
 }
 
 func (idx *Index) BlobIndex(bh restic.BlobHandle) int {

@@ -1,0 +1,11 @@
+Enhancement: Reduce peak memory usage while loading the repository index
+
+At the start of most commands, restic temporarily needed a significant
+amount of extra memory while reading the repository index, especially
+for repositories containing many blobs. Restic now decodes index files
+piece by piece instead of all at once, which lowers the peak memory
+usage while loading the index by more than a third. As several index
+files are loaded in parallel, hosts with limited memory benefit the
+most from this change.
+
+https://github.com/restic/restic/pull/21938
